@@ -6,7 +6,8 @@ from typing import Any
 
 from hylyre.api.agent import HylyreAgent
 from hylyre.api.common_operation_contract import COMMON_OPERATION_KEYS
-from hylyre.api.exceptions import PlannedStepContractError
+from hylyre.api.exceptions import PlannedStepContractError, SelectorResolutionError, UnsafeActionTarget
+from hylyre.api.outcome import ActionObservation
 from hylyre.api.outcome_from_error import typed_exception_outcome
 from hylyre.api.planned_step_keys import PLANNED_STEP_ROOT_KEYS
 
@@ -80,8 +81,17 @@ async def dispatch_planned_step(
             (root in {"wait_for", "wait_gone"} and has_boolean_filters(block))
         ):
             return capability_block(root, exc)
+        observation = None
+        if isinstance(exc, SelectorResolutionError) and (
+            isinstance(exc, UnsafeActionTarget) or exc.scrolls_performed
+        ):
+            operation = payload[root].get("type", root) if root == "action" else root
+            facts = {}
+            if operation == "scroll_to" or exc.scrolls_performed:
+                facts["scrolls_performed"] = exc.scrolls_performed
+            observation = ActionObservation(operation, False, facts)
         outcome = typed_exception_outcome(
-            exc, block if isinstance(block, dict) else None
+            exc, block if isinstance(block, dict) else None, observation=observation,
         )
         if outcome is None:
             raise

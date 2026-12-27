@@ -103,10 +103,14 @@
 ## 属性过滤及状态设置
 
 ```json
+{"wait_for":{"by_id":"undo","enabled":false,"timeout":3}}
+{"get_component_property":{"target":{"by_id":"undo"},"property":"enabled"}}
 {"wait_for":{"by_id":"checkbox","checked":false,"timeout":3}}
 {"wait_gone":{"by_id":"checkbox","checked":true,"timeout":3}}
 {"set_checked":{"target":{"by_id":"checkbox"},"checked":true,"timeout":3}}
 ```
+
+用稳定 ID 确认指定控件的状态。`wait_for` 的 `not_found` 表示完整谓词零匹配。`property_observations` 中 `false` 是观察值，各项分别对应候选。属性不可观察时会报告能力问题。读取属性用于观察，确认业务条件可使用 `wait_for`。
 
 选择器增加 checked/checkable/focused，和已有 clickable/enabled/scrollable 共用三态读取。输入只接受 JSON 布尔；读取侧接受布尔和字符串 true/false，其它或缺失为不可观测。**兼容变化**：已有 clickable/enabled/scrollable 显式 false 现在会精确过滤；原先依赖 false 被忽略的调用应移除字段。字符串布尔输入应改成 JSON 布尔。
 

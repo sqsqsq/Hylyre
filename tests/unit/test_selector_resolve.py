@@ -6,7 +6,7 @@ import pytest
 
 from hylyre.api.exceptions import SelectorResolutionError
 from hylyre.api.selector_resolve import (
-    finalize_tap_hit,
+    resolve_action_one,
     pick_best_tap_hit,
     resolve_first_hit_match_center_in_container,
     resolve_one,
@@ -157,7 +157,7 @@ def test_after_still_uses_tree_order() -> None:
     assert resolve_targets(tree, {"by_text": "提交", "after": {"by_text": "标题"}}) == []
 
 
-def test_finalize_tap_hit_remediates_zero_area_clickable() -> None:
+def test_action_resolver_remediates_zero_area_clickable() -> None:
     row = _node(
         {
             "type": "Row",
@@ -170,7 +170,7 @@ def test_finalize_tap_hit_remediates_zero_area_clickable() -> None:
     tree = _node({"type": "Root", "bounds": "[0,0][500,800]"}, row)
     raw = resolve_one(tree, {"by_text": "目标"})
     assert raw.center == (0, 0)
-    safe = finalize_tap_hit(tree, {"by_text": "目标"}, raw)
+    safe = resolve_action_one(tree, {"by_text": "目标"})
     assert safe.center == (100, 65)
 
 

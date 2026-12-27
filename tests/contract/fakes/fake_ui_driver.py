@@ -85,6 +85,7 @@ class FakeUiDriver(UiDriverBase):
                     }.items()
                     if value is not None
                 },
+                check_point=False,
             )
             resolved_center = hit.center
         if by_text is not None and by_text in self.fail_touch_by_text:
@@ -154,6 +155,7 @@ class FakeUiDriver(UiDriverBase):
                     }.items()
                     if value is not None
                 },
+                check_point=False,
             )
         event = {
             "text": text,

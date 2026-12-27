@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
 from hylyre.api.agent import HylyreAgent
 from hylyre.api.exceptions import StepSkipped
 from hylyre.api.selector_ops import is_pure_by_text_pred, scroll_until_visible
+from hylyre.api.step_dispatch import dispatch_planned_step
+from hylyre.cli.__main__ import app
 from hylyre.cli.commands import steps_cmd
+from hylyre.contracts import validate_against
 from hylyre.drivers.hypium import hdc_cli
+from hylyre.harness.runner import verify_report
 from hylyre.scenario.runner import resolved_outcome, ScenarioRunResult
 from hylyre.scenario.plan_parse import ParsedPlan, TestCase
 from hylyre.scenario.runner import CaseResult
@@ -966,3 +972,320 @@ async def test_scroll_to_block_native_touch_when_all_resolve_misses() -> None:
             {"scroll_to": {"by_text": "原生点击", "tap": True}}
         )
     assert not [e for e in ui.events if e[0] == "touch"]
+
+
+def _adjacent_controls(*, enabled=False, clickable_row=False, label="Undo") -> dict:
+    undo = _tree_node({
+        "id": "undo", "type": "Button", "text": label, "bounds": "[1091,261][1272,369]",
+        "enabled": enabled, "clickable": enabled,
+    })
+    add = _tree_node({
+        "id": "add", "type": "Button", "bounds": "[639,261][862,369]",
+        "enabled": True, "clickable": True,
+    })
+    row = _tree_node({
+        "id": "row", "type": "Row", "bounds": "[0,249][1320,393]",
+        "enabled": True, "clickable": clickable_row,
+    }, _tree_node({"type": "Wrapper"}, add), undo)
+    return _tree_node({"type": "Root", "bounds": "[0,0][1320,2400]"}, row)
+
+
+@pytest.mark.parametrize("operation", ["touch", "input", "scroll_to", "drag_start", "drag_end"])
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_adjacent_control_dispatch(operation, enabled):
+    pred = {"by_text": "Undo", "match": "exact"}
+    coordinate = {"x": 80, "y": 200}
+    steps = {
+        "touch": {"touch": pred},
+        "input": {"input": {"into": pred, "text": "sample"}},
+        "scroll_to": {"scroll_to": {"by_text": "Undo", "tap": True}},
+        "drag_start": {"drag": {"start": pred, "end": coordinate}},
+        "drag_end": {"drag": {"start": coordinate, "end": pred}},
+    }
+    ui = FakeUiDriver(dump_tree=_adjacent_controls(enabled=enabled))
+    result = await dispatch_planned_step(HylyreAgent(ui=ui), steps[operation])
+    request = result.selector.request.to_dict()
+    assert request == {
+        "kind": "by_text", "value": "Undo",
+        "match": None if operation == "scroll_to" else "exact", "constraints": {},
+    }
+    actions = [(name, payload) for name, payload in ui.events if name not in {"connect", "dump_ui"}]
+    assert [name for name, _ in ui.events].count("dump_ui") == 1
+    resolution = result.selector.resolution.to_dict()
+    if enabled:
+        assert result.outcome_dict()["status"] == "passed"
+        assert resolution["selected"] == {"id": "undo", "bounds": "[1091,261][1272,369]"}
+        if operation.startswith("drag"):
+            assert [name for name, _ in actions] == ["drag"]
+            assert actions[0][1][operation.removeprefix("drag_")] == (1181, 315)
+        else:
+            assert [name for name, _ in actions] == (["touch", "input_text"] if operation == "input" else ["touch"])
+            assert (actions[0][1]["x"], actions[0][1]["y"]) == (1181, 315)
+            assert result.observation.facts["center"] == [1181, 315]
+    else:
+        assert actions == []
+        assert result.failure.code == "selector.x_hylyre.unsafe_action_target"
+        assert result.observation.performed is False
+        assert "center" not in result.observation.facts
+        assert resolution == {
+            "state": "unresolvable", "candidate_count": 1, "selected": None,
+            "candidates": [{"id": "undo", "bounds": "[1091,261][1272,369]"}],
+            "reason_code": "selector.x_hylyre.conflicting_hit",
+            "facts": {"dump_status": "available", "request_complete": True,
+                      "resolver_entered": True, "candidate_countable": True},
+        }
+
+
+@pytest.mark.parametrize("in_subtree", [False, True])
+async def test_container_tap_checks_last_scroll_frame(in_subtree):
+    conflict = _adjacent_controls(clickable_row=True)
+    row = conflict["children"].pop()
+    container = _tree_node({
+        "type": "Scroll", "id": "region", "scrollable": True, "bounds": "[0,0][1320,800]",
+    })
+    conflict["children"].append(container)
+    (container["children"] if in_subtree else conflict["children"]).append(row)
+
+    class ScrollingDriver(FakeUiDriver):
+        async def swipe(self, **kwargs):
+            await super().swipe(**kwargs)
+            self.dump_tree = conflict
+
+    ui = ScrollingDriver(dump_tree=_tree_node(conflict["attributes"], _tree_node(container["attributes"])))
+    result = await dispatch_planned_step(HylyreAgent(ui=ui), {"scroll_to": {
+        "by_text": "Undo", "in": {"by_id": "region"}, "max_scrolls": 1, "tap": True,
+    }})
+    assert result.failure.code == "selector.x_hylyre.unsafe_action_target"
+    assert result.observation.performed is False
+    assert result.observation.facts["scrolls_performed"] == 1
+    assert [name for name, _ in ui.events if name in {"swipe", "touch"}] == ["swipe"]
+
+
+async def test_conflict_does_not_change_locating_or_structured_actions():
+    tree = _adjacent_controls()
+    root_row = tree["children"][0]
+    add = root_row["children"][0]["children"][0]
+    add["attributes"]["key"] = add["attributes"].pop("id")
+    ui = FakeUiDriver(dump_tree=tree)
+    agent = HylyreAgent(ui=ui)
+    located = await dispatch_planned_step(agent, {"scroll_to": {"by_text": "Undo"}})
+    assert located.selector.resolution.selected["id"] == "row"
+    assert not [name for name, _ in ui.events if name in {"touch", "swipe"}]
+
+    scoped = await dispatch_planned_step(agent, {"touch": {
+        "by_text": "Undo", "within": {"by_id": "row"},
+    }})
+    assert scoped.selector.resolution.selected["id"] == "undo"
+    assert scoped.observation.facts["center"] == [1181, 315]
+    native = await dispatch_planned_step(agent, {"touch": {"by_id": "undo"}})
+    assert native.selector.resolution.selected["id"] == "undo"
+    assert native.observation.facts == {"engine": "native"}
+    drag = await dispatch_planned_step(agent, {"drag": {
+        "start": {"x": 1, "y": 1}, "end": {"by_key": "add"},
+    }})
+    assert drag.selector.resolution.selected["id"] == "add"
+    assert ui.events[-1][1]["end"] == (750, 315)
+
+
+@pytest.mark.parametrize("bounds", [None, "[1091,261][1091,261]"])
+async def test_inactive_text_target_requires_usable_original_bounds(bounds):
+    tree = _adjacent_controls()
+    undo = tree["children"][0]["children"][1]["attributes"]
+    undo["bounds"] = bounds
+    ui = FakeUiDriver(dump_tree=tree)
+    result = await dispatch_planned_step(HylyreAgent(ui=ui), {"touch": {"by_text": "Undo"}})
+    assert result.failure.code == "selector.x_hylyre.unsafe_action_target"
+    assert result.selector.resolution.candidates[0] == {"id": "undo", "bounds": bounds}
+    assert not [name for name, _ in ui.events if name == "touch"]
+
+
+@pytest.mark.parametrize("capture_available", [True, False])
+def test_cli_conflict_trace_uses_failure_boundary(tmp_path, monkeypatch, capture_available):
+    private_text = "account:6222021234567890"
+
+    class CaptureDriver(FakeUiDriver):
+        async def dump_ui(self):
+            if not capture_available and any(name == "dump_ui" for name, _ in self.events):
+                raise RuntimeError("device transport closed")
+            return await super().dump_ui()
+
+        async def screenshot(self):
+            if not capture_available:
+                raise RuntimeError("device transport closed")
+            return await super().screenshot()
+
+    ui = CaptureDriver(dump_tree=_adjacent_controls(label=private_text))
+
+    async def with_driver(**kwargs):
+        return await kwargs["fn"](HylyreAgent(ui=ui))
+
+    monkeypatch.setattr(steps_cmd, "_with_hypium_agent", with_driver)
+    steps_path = tmp_path / "steps.json"
+    steps_path.write_text(json.dumps([
+        {"touch": {"x": 4, "y": 6}},
+        {"input": {"into": {"by_text": private_text}, "text": "secret input"}},
+        {"touch": {"x": 9, "y": 11}},
+    ]), encoding="utf-8")
+    report = tmp_path / "report.md"
+    trace = tmp_path / "trace.json"
+    result = CliRunner().invoke(app, [
+        "run", "--steps-file", str(steps_path), "--feature", "unsafe-target",
+        "--report-out", str(report), "--trace-out", str(trace),
+    ])
+    assert trace.is_file(), result.output
+    trace_text = trace.read_text(encoding="utf-8")
+    assert "6222021234567890" not in trace_text
+    assert "secret input" not in trace_text
+    assert "6222021234567890" not in report.read_text(encoding="utf-8")
+    run_case = json.loads(trace_text)["cases"][0]
+    first, failed, subsequent = run_case["steps"]
+    assert [step["index"] for step in (first, failed, subsequent)] == [0, 1, 2]
+    assert [step["outcome"]["status"] for step in (first, failed, subsequent)] == ["passed", "failed", "blocked"]
+    assert failed["device_session"]
+    assert failed["outcome"]["failure"]["code"] == "selector.x_hylyre.unsafe_action_target"
+    assert failed["outcome"]["observation"]["performed"] is False
+    assert failed["selector"]["request"]["constraints"] == {}
+    assert failed["selector"]["resolution"]["candidates"] == [{"id": "undo", "bounds": "[1091,261][1272,369]"}]
+    assert not validate_against("/$defs/stepResultV1", failed)
+    assert verify_report(report, trace)
+    assert run_case["evidence"] == ("complete" if capture_available else "incomplete")
+    if capture_available:
+        assert {ref["kind"] for ref in failed["artifacts"]} == {"ui_dump", "screenshot"}
+        for ref in failed["artifacts"]:
+            assert ref["sha256"] == hashlib.sha256((trace.parent / ref["path"]).read_bytes()).hexdigest()
+    else:
+        assert not failed["artifacts"]
+        assert failed["extensions"]["hylyre.capture"]["screen"] == "unavailable"
+    assert [name for name, _ in ui.events if name in {"touch", "input_text"}] == ["touch"]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_adjacent_control_waits_keep_observed_node_identity(enabled):
+    agent = HylyreAgent(ui=FakeUiDriver(dump_tree=_adjacent_controls(enabled=enabled)))
+    for pred, observed in (({"by_text": "Undo", "match": "exact"}, True), ({"by_id": "undo"}, enabled)):
+        expected_id = "undo" if enabled or "by_id" in pred else "row"
+        for expected in (False, True):
+            result = await dispatch_planned_step(agent, {"wait_for": {
+                **pred, "enabled": expected, "timeout": 0.001,
+            }})
+            matching = expected == observed
+            assert result.outcome_dict()["status"] == ("passed" if matching else "failed")
+            assert result.selector.resolution.state == ("unique" if matching else "not_found")
+            assert result.observation.facts["property_observations"] == [
+                {"id": expected_id, "properties": {"enabled": observed}},
+            ]
+
+    gone = await dispatch_planned_step(agent, {"wait_gone": {
+        "by_id": "missing", "enabled": True, "timeout": 0.001,
+    }})
+    assert gone.outcome_dict()["status"] == "passed"
+    assert gone.observation.facts["property_observations"] == []
+
+
+async def test_indexed_tap_fallback_keeps_the_original_scoped_match():
+    def button(button_id, label_id, y):
+        return _tree_node({
+            "type": "Button", "id": button_id, "bounds": "[0,0][0,0]", "clickable": True,
+        }, _tree_node({
+            "type": "Text", "id": label_id, "text": "Label", "bounds": f"[50,{y}][150,{y + 30}]",
+        }))
+
+    overlay = _tree_node({"type": "Sheet", "bounds": "[0,0][500,800]"},
+                         button("first", "label-first", 100), button("second", "label-second", 300))
+    root = _tree_node({"type": "Root", "bounds": "[0,0][500,800]"}, button("back", "hidden", 500), overlay)
+    ui = FakeUiDriver(dump_tree=root)
+    agent = HylyreAgent(ui=ui)
+    pred = {"all": [{"by_text": "Label", "match": "exact"}, {"by_type": "Button"}], "scope": "top_overlay"}
+    ambiguous = await dispatch_planned_step(agent, {"scroll_to": {**pred, "tap": True}})
+    assert ambiguous.failure.code == "selector.ambiguous"
+    assert not [event for event in ui.events if event[0] == "touch"]
+
+    result = await dispatch_planned_step(agent, {"scroll_to": {**pred, "tap": True, "index": 1}})
+    assert result.selector.resolution.selected == {"id": "label-second", "bounds": "[50,300][150,330]"}
+    assert result.observation.facts["center"] == [100, 315]
+    assert ui.events[-1][1]["y"] == 315
+
+
+async def test_labels_of_clickable_owner_deduplicate_with_inactive_sibling():
+    tree = _adjacent_controls(clickable_row=True)
+    row = tree["children"][0]
+    row["children"][0]["attributes"]["enabled"] = False
+    row["children"].append(_tree_node({
+        "type": "Text", "text": "Undo", "bounds": "[1100,325][1200,350]",
+    }))
+    ui = FakeUiDriver(dump_tree=tree)
+    result = await dispatch_planned_step(HylyreAgent(ui=ui), {"touch": {
+        "all": [{"by_text": "Undo", "match": "exact"}, {"by_id": "row"}],
+    }})
+    assert result.selector.resolution.selected == {"id": "row", "bounds": "[0,249][1320,393]"}
+    assert result.observation.facts["center"] == [660, 321]
+    assert [name for name, _ in ui.events if name == "touch"] == ["touch"]
+
+
+@pytest.mark.parametrize("operation", ["touch", "scroll_to"])
+@pytest.mark.parametrize("cover", ["background_mask", "foreground_mask", "overlapping_control"])
+async def test_mask_order_for_text_in_clickable_panel(operation, cover):
+    mask = _tree_node({
+        "id": "mask", "type": "Column", "clickable": True, "enabled": True,
+        "bounds": "[640,1060][680,1140]" if cover == "overlapping_control" else "[0,0][1320,2400]",
+    })
+    label = _tree_node({"type": "Text", "text": "Bank", "bounds": "[40,1060][300,1140]"})
+    item = _tree_node({
+        "id": "item", "type": "Row", "clickable": True, "enabled": True,
+        "bounds": "[0,1000][1320,1200]",
+    }, label)
+    panel = _tree_node({"type": "Column", "bounds": "[0,800][1320,2400]"}, item)
+    branches = (panel, mask) if cover == "foreground_mask" else (mask, panel)
+    stack = _tree_node({"type": "Stack"}, *branches)
+    tree = _tree_node({"type": "Root", "bounds": "[0,0][1320,2400]"}, stack)
+    ui = FakeUiDriver(dump_tree=tree)
+    pred = {"by_text": "Bank", "match": "exact"}
+    if operation == "scroll_to":
+        pred["tap"] = True
+    result = await dispatch_planned_step(HylyreAgent(ui=ui), {operation: pred})
+    clicks = [(event["x"], event["y"]) for name, event in ui.events if name == "touch"]
+    if cover == "background_mask":
+        assert result.selector.resolution.selected == {"id": "item", "bounds": "[0,1000][1320,1200]"}
+        assert clicks == [(660, 1100)]
+    else:
+        assert result.failure.code == "selector.x_hylyre.unsafe_action_target"
+        assert not clicks
+
+
+@pytest.mark.parametrize("constraint", ["text_only", "within", "host_type", "host_and_fragment", "incorrect_type"])
+async def test_dispatch_inline_uses_host_identity_and_real_fragment_bounds(constraint):
+    def rich_host(kind, host_id, fragment_id, top):
+        return _tree_node({
+            "id": host_id, "type": kind, "text": "agree Terms", "bounds": f"[0,{top}][1000,{top + 100}]",
+            "spans": [{
+                "id": fragment_id, "text": "Terms", "clickable": True,
+                "bounds": f"[600,{top}][900,{top + 100}]",
+            }],
+        })
+
+    host = rich_host("Text", "host", "terms", 100)
+    other = rich_host("Button", "other-host", "other-terms", 300)
+    text = {"by_text": "Terms", "match": "exact"}
+    if constraint == "text_only":
+        nodes = (host,)
+        pred = text
+    elif constraint == "within":
+        nodes = (other, host)
+        pred = {**text, "within": {"by_id": "host"}}
+    else:
+        nodes = (other, host)
+        kind = "Row" if constraint == "incorrect_type" else "Text"
+        pred = {"all": [text, {"by_type": kind}], "enabled": True}
+        if constraint == "host_and_fragment":
+            pred["all"].extend([{"by_id": "host"}, {"by_id": "terms"}])
+
+    ui = FakeUiDriver(dump_tree=_tree_node({"type": "Root", "bounds": "[0,0][1320,2400]"}, *nodes))
+    result = await dispatch_planned_step(HylyreAgent(ui=ui), {"touch": pred})
+    clicks = [(event["x"], event["y"]) for name, event in ui.events if name == "touch"]
+    if constraint == "incorrect_type":
+        assert result.failure.code == "selector.not_found"
+        assert not clicks
+    else:
+        assert clicks == [(750, 150)]
+        assert result.selector.resolution.selected == {"id": "terms", "bounds": "[600,100][900,200]"}
+        assert result.observation.facts["resolution_kind"] == "span_bounds"

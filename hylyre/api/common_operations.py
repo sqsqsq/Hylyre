@@ -10,14 +10,14 @@ from pathlib import Path
 from typing import Any
 
 from hylyre.api.common_operation_contract import COMMON_OPERATION_KEYS, validate_common_operation
-from hylyre.api.exceptions import CapabilityUnsupported, PlannedStepContractError
+from hylyre.api.exceptions import CapabilityUnsupported, PlannedStepContractError, SelectorResolutionError
 from hylyre.api.outcome import (
     ActionObservation, CapabilityCause, Failure, OperationBlocked, OperationFailed,
     OperationPassed, SelectorEvidence, SelectorResolution, artifact_from_file,
 )
 from hylyre.api.selector_contract import selector_request
 from hylyre.api.selector_ops import tree_from_dump
-from hylyre.api.selector_resolve import resolve_one
+from hylyre.api.selector_resolve import resolve_action_one, resolve_one
 from hylyre.ui_dump_hints import parse_bounds_rect
 
 
@@ -62,9 +62,20 @@ class CommonOperationsMixin:
                 point = (value["x"], value["y"])
                 selected = {"point": list(point)}
             else:
-                hit = resolve_one(tree, value, lift_text=not component)
+                assert tree is not None
+                try:
+                    if component:
+                        hit = resolve_one(tree, value, lift_text=False)
+                    else:
+                        hit = resolve_action_one(tree, value)
+                except SelectorResolutionError as exc:
+                    exc.selector = {**(exc.selector or {}), "predicate": value}
+                    raise
                 point = hit.center
-                selector = SelectorEvidence(selector_request(value), SelectorResolution.unique(hit.id or hit.key or str(hit.tree_index), hit.tap_bounds))
+                target = {"id": hit.id or hit.key or None, "bounds": hit.tap_bounds}
+                selector = SelectorEvidence(
+                    selector_request(value), SelectorResolution("unique", 1, target, (target,))
+                )
                 selected = {"id": hit.id, "key": hit.key, "type": hit.type, "text": hit.text,
                             "bounds": hit.tap_bounds, "point": list(point)}
                 if component:

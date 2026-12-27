@@ -5,7 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Any
 
-from hylyre.api.exceptions import PlannedStepContractError, SelectorContractError, SelectorResolutionError
+from hylyre.api.exceptions import (
+    PlannedStepContractError,
+    SelectorContractError,
+    SelectorResolutionError,
+    UnsafeActionTarget,
+)
 from hylyre.api.component_properties import BOOLEAN_PROPERTIES, observable_bool, property_value
 from hylyre.api.selector_contract import normalize_match, text_matches
 from hylyre.ui_dump_hints import parse_bounds_rect
@@ -150,35 +155,15 @@ def _center_in_bounds(center: tuple[int, int], bounds_s: str) -> bool:
     return x1 <= x <= x2 and y1 <= y <= y2
 
 
-def _hit_with_match_node_center(hit: ResolvedHit, fn: _FlatNode) -> ResolvedHit:
-    match_bounds = str(fn.attrs.get("bounds") or "")
-    mc = _center_of_bounds(match_bounds)
-    if mc is None:
-        return hit
-    return ResolvedHit(
-        center=mc,
-        tap_bounds=match_bounds,
-        attrs=dict(fn.attrs),
-        overlay_rank=fn.overlay_rank,
-        depth=fn.depth,
-        tree_index=fn.tree_index,
-        type=str(fn.attrs.get("type") or ""),
-        text=_node_text(fn.attrs),
-        id=str(fn.attrs.get("id") or ""),
-        key=str(fn.attrs.get("key") or ""),
-        clickable=_attr_bool(fn.attrs, "clickable"),
-        enabled=_attr_bool(fn.attrs, "enabled"),
-        node=fn.node,
-    )
+def _usable_bounds(bounds: str) -> tuple[int, int, int, int] | None:
+    rect = parse_bounds_rect(bounds)
+    return rect if _bounds_area(rect) else None
 
 
 def _is_usable_tap_hit(hit: ResolvedHit) -> bool:
-    rect = parse_bounds_rect(hit.tap_bounds if hit.tap_bounds else None)
-    if rect is None or _bounds_area(rect) <= 0:
-        return False
-    x, y = hit.center
-    x1, y1, x2, y2 = rect
-    return x1 <= x <= x2 and y1 <= y <= y2
+    return _usable_bounds(hit.tap_bounds) is not None and _center_in_bounds(
+        hit.center, hit.tap_bounds
+    )
 
 
 def _inline_fragments(attrs: dict[str, Any]) -> list[dict[str, Any]]:
@@ -385,36 +370,7 @@ def _has_real_inline_descendant(
 
 def _is_noninteractive_inline_node(fn: _FlatNode) -> bool:
     typ = str(fn.attrs.get("type") or "").lower()
-    return typ in {"span", "inline", "inlinetext"} and not (
-        _attr_bool(fn.attrs, "clickable")
-        or fn.attrs.get("action")
-        or fn.attrs.get("semantic_action")
-    )
-
-
-def finalize_tap_hit(
-    tree: dict[str, Any],
-    pred: dict[str, Any],
-    hit: ResolvedHit,
-) -> ResolvedHit:
-    """Ensure tap center is usable; fall back to matched node center when lift is degenerate."""
-    if _is_usable_tap_hit(hit):
-        return hit
-    work_pred = dict(pred)
-    work_pred.pop("scope", None)
-    work_pred.pop("within", None)
-    for root in _search_roots(tree, pred):
-        flat, screen_area = _flatten_subtree(root)
-        for fn in flat:
-            if not _pred_matches_node(flat, fn, work_pred, screen_area=screen_area):
-                continue
-            remediated = _hit_with_match_node_center(hit, fn)
-            if _is_usable_tap_hit(remediated):
-                return remediated
-            alt = _flat_to_hit(fn)
-            if alt and _is_usable_tap_hit(alt):
-                return alt
-    return hit
+    return typ in {"span", "inline", "inlinetext"} and not _can_handle_touch(fn.attrs)
 
 
 def pick_best_tap_hit(hits: list[ResolvedHit]) -> ResolvedHit | None:
@@ -423,107 +379,6 @@ def pick_best_tap_hit(hits: list[ResolvedHit]) -> ResolvedHit | None:
         if _is_usable_tap_hit(hit):
             return hit
     return ordered[0] if ordered else None
-
-
-def _uses_text_lift(work_pred: dict[str, Any]) -> bool:
-    return work_pred.get("by_text") is not None or (
-        work_pred.get("all")
-        and any(
-            isinstance(s, dict) and s.get("by_text") is not None
-            for s in (work_pred.get("all") or [])
-        )
-    )
-
-
-def resolve_first_hit_match_center_in_container(
-    tree: dict[str, Any],
-    pred: dict[str, Any],
-    container_bounds_s: str,
-) -> ResolvedHit | None:
-    """Full-tree resolve; accept when matched node center is inside container bounds."""
-    _validate_selector_predicate(pred)
-    if not container_bounds_s:
-        return None
-    work_pred = dict(pred)
-    work_pred.pop("scope", None)
-    work_pred.pop("within", None)
-    text_pred = _text_predicate_with_inherited_match(pred)
-    requested_match, effective_match = _text_match_for_predicate(pred, text_pred)
-
-    candidates: list[ResolvedHit] = []
-    has_unresolvable_inline_candidate = False
-    for root in _search_roots(tree, pred):
-        flat, screen_area = _flatten_subtree(root)
-        for fn in flat:
-            inline_hits = _inline_hits_for_node(
-                fn,
-                text_pred or work_pred,
-                requested_match=requested_match,
-                effective_match=effective_match,
-            )
-            for inline_hit in inline_hits:
-                if _center_in_bounds(inline_hit.center, container_bounds_s):
-                    candidates.append(inline_hit)
-            if inline_hits:
-                continue
-            if not _pred_matches_node(flat, fn, work_pred, screen_area=screen_area):
-                continue
-            if text_pred is not None and _inline_target_is_unresolvable(
-                fn, pred, text_pred=text_pred
-            ):
-                has_unresolvable_inline_candidate = True
-            match_center = _center_of_bounds(str(fn.attrs.get("bounds") or ""))
-            if match_center is None or not _center_in_bounds(
-                match_center, container_bounds_s
-            ):
-                continue
-            if _uses_text_lift(work_pred) and not _is_noninteractive_inline_node(fn):
-                lifted = _lift_tap_target(flat, fn.tree_index, screen_area=screen_area)
-                hit = _flat_to_hit(lifted)
-            else:
-                hit = _flat_to_hit(fn)
-            if hit is None:
-                continue
-            if not _center_in_bounds(hit.center, container_bounds_s):
-                hit = _hit_with_match_node_center(hit, fn)
-            hit = finalize_tap_hit(tree, pred, hit)
-            if _is_usable_tap_hit(hit):
-                candidates.append(hit)
-    if not candidates:
-        return None
-    if has_unresolvable_inline_candidate and len(candidates) == 1:
-        raise SelectorResolutionError(
-            "inline target has no independently clickable bounds",
-            failure_code="inline_target_unresolvable",
-            selector=_selector_evidence_for_predicate(
-                pred, engine="resolver", candidate_count=0
-            ),
-            evidence={
-                "resolution_kind": "aggregate_text_only",
-                "fragment_bounds": None,
-            },
-        )
-    ordered = [
-        replace(
-            hit,
-            requested_match=requested_match,
-            effective_match=effective_match,
-            candidate_count=len(candidates),
-            engine="resolver",
-        )
-        for hit in _sort_hits(candidates)
-    ]
-    if len(ordered) > 1:
-        raise SelectorResolutionError(
-            f"ambiguous target inside container: {len(ordered)} candidates",
-            candidates_summary=candidates_summary(ordered),
-            failure_code="selector_ambiguous",
-            selector=_selector_evidence_for_predicate(
-                pred, engine="resolver", candidate_count=len(ordered)
-            ),
-            evidence={"candidate_count": len(ordered)},
-        )
-    return ordered[0]
 
 
 def _find_overlay_roots(tree: dict[str, Any]) -> list[dict[str, Any]]:
@@ -626,21 +481,22 @@ def _text_matches(text: str, pattern: str, match_mode: str) -> bool:
     return text_matches(text, pattern, match_mode)
 
 
-def _base_selector_match(attrs: dict[str, Any], pred: dict[str, Any]) -> bool:
+def _base_selector_match(
+    attrs: dict[str, Any], pred: dict[str, Any], *, host_attrs: dict[str, Any] | None = None
+) -> bool:
     _requested, match_mode = normalize_match(
         pred.get("match"), selector=pred
     )
     if pred.get("by_text") is not None:
         if not _text_matches(_node_text(attrs), str(pred["by_text"]), match_mode):
             return False
-    if pred.get("by_id") is not None:
-        if str(attrs.get("id") or "") != str(pred["by_id"]):
-            return False
-    if pred.get("by_type") is not None:
-        if str(attrs.get("type") or "") != str(pred["by_type"]):
-            return False
-    if pred.get("by_key") is not None:
-        if str(attrs.get("key") or "") != str(pred["by_key"]):
+    for name in ("id", "type", "key"):
+        value = pred.get(f"by_{name}")
+        if (
+            value is not None
+            and str(attrs.get(name) or "") != str(value)
+            and (host_attrs is None or str(host_attrs.get(name) or "") != str(value))
+        ):
             return False
     return True
 
@@ -726,11 +582,12 @@ def _single_pred_on_flat(
     *,
     screen_area: int,
     lift_text: bool = True,
+    host_attrs: dict[str, Any] | None = None,
 ) -> bool:
     if _is_dump_container(fn):
         return False
     has_base = any(pred.get(k) is not None for k in ("by_text", "by_id", "by_type", "by_key"))
-    if has_base and not _base_selector_match(fn.attrs, pred):
+    if has_base and not _base_selector_match(fn.attrs, pred, host_attrs=host_attrs):
         return False
 
     if lift_text and pred.get("by_text") is not None:
@@ -741,7 +598,7 @@ def _single_pred_on_flat(
     tattrs = target.attrs
     for k in ("by_type", "by_id", "by_key"):
         if pred.get(k) is not None:
-            if not _base_selector_match(tattrs, {k: pred[k]}):
+            if not _base_selector_match(tattrs, {k: pred[k]}, host_attrs=host_attrs):
                 return False
     if not _filter_match(tattrs, pred):
         return False
@@ -767,6 +624,7 @@ def _pred_matches_node(
     *,
     screen_area: int,
     lift_text: bool = True,
+    host_attrs: dict[str, Any] | None = None,
 ) -> bool:
     if _is_dump_container(fn):
         return False
@@ -780,12 +638,14 @@ def _pred_matches_node(
         )
         text_sub = _text_predicate_with_inherited_match(pred, text_sub_raw)
         if text_sub is not None and text_sub_raw is not None:
-            if not _base_selector_match(fn.attrs, text_sub):
+            if not _base_selector_match(fn.attrs, text_sub, host_attrs=host_attrs):
                 return False
             target = _lift_tap_target(flat, fn.tree_index, screen_area=screen_area) if lift_text else fn
             tidx = target.tree_index
         else:
-            if not _single_pred_on_flat(flat, fn, subs[0], screen_area=screen_area, lift_text=lift_text):
+            if not _single_pred_on_flat(
+                flat, fn, subs[0], screen_area=screen_area, lift_text=lift_text, host_attrs=host_attrs
+            ):
                 return False
             target = fn
             tidx = fn.tree_index
@@ -802,7 +662,7 @@ def _pred_matches_node(
             tattrs = target.attrs
             for k in ("by_type", "by_id", "by_key", "by_text"):
                 if sp.get(k) is not None:
-                    if not _base_selector_match(tattrs, {k: sp[k]}):
+                    if not _base_selector_match(tattrs, {k: sp[k]}, host_attrs=host_attrs):
                         return False
             if not _filter_match(tattrs, sp):
                 return False
@@ -821,7 +681,9 @@ def _pred_matches_node(
                 ):
                     return False
         return _filter_match(target.attrs, pred)
-    return _single_pred_on_flat(flat, fn, pred, screen_area=screen_area, lift_text=lift_text)
+    return _single_pred_on_flat(
+        flat, fn, pred, screen_area=screen_area, lift_text=lift_text, host_attrs=host_attrs
+    )
 
 
 def _flat_to_hit(fn: _FlatNode) -> ResolvedHit | None:
@@ -868,11 +730,12 @@ def node_for_hit(tree: dict[str, Any], hit: ResolvedHit) -> dict[str, Any]:
     )
 
 
+def _hit_order(hit: ResolvedHit) -> tuple[int, int, int, int]:
+    return -hit.overlay_rank, -int(hit.clickable), -int(hit.enabled), hit.tree_index
+
+
 def _sort_hits(hits: list[ResolvedHit]) -> list[ResolvedHit]:
-    return sorted(
-        hits,
-        key=lambda h: (-h.overlay_rank, -int(h.clickable), -int(h.enabled), h.tree_index),
-    )
+    return sorted(hits, key=_hit_order)
 
 
 def _search_roots(tree: dict[str, Any], pred: dict[str, Any], *, lift_text: bool = True) -> list[dict[str, Any]]:
@@ -961,91 +824,154 @@ def _validate_selector_predicate(
     seen.remove(marker)
 
 
+@dataclass
+class _Candidate:
+    """A selected node or fragment and its matches in the same dump."""
+
+    target: _FlatNode
+    hit: ResolvedHit | None
+    origins: list[_FlatNode]
+
+    def sort_key(self) -> tuple[int, int, int, int]:
+        if self.hit is not None:
+            return _hit_order(self.hit)
+        attrs = self.target.attrs
+        return (
+            -self.target.overlay_rank,
+            -int(_attr_bool(attrs, "clickable")),
+            -int(_attr_bool(attrs, "enabled")),
+            self.target.tree_index,
+        )
+
+    def target_row(self) -> dict[str, Any]:
+        return self.hit.summary_row() if self.hit is not None else _node_candidate(self.target)
+
+    def origin_rows(self) -> list[dict[str, Any]]:
+        if self.hit is not None and self.hit.resolution_kind is not None:
+            return [{"id": self.hit.id or None, "bounds": self.hit.tap_bounds or None}]
+        return [_node_candidate(fn) for fn in self.origins]
+
+
+def _node_candidate(fn: _FlatNode) -> dict[str, Any]:
+    return {
+        "id": str(fn.attrs.get("id") or fn.attrs.get("key") or "") or None,
+        "bounds": str(fn.attrs.get("bounds") or "") or None,
+    }
+
+
+def _collect_candidates(
+    tree: dict[str, Any],
+    pred: dict[str, Any],
+    *,
+    lift_text: bool,
+    allow_empty: bool,
+    check_point: bool = False,
+    container_bounds: str | None = None,
+    prefer_visible: bool = False,
+    track_inline: bool = False,
+) -> tuple[list[_Candidate], bool]:
+    if not isinstance(tree, dict):
+        raise SelectorResolutionError("tree must be a dict")
+    _validate_selector_predicate(pred)
+    text_pred = _text_predicate_with_inherited_match(pred)
+    requested_match, effective_match = _text_match_for_predicate(pred, text_pred)
+    work_pred = {k: v for k, v in pred.items() if k not in ("scope", "within")}
+
+    candidates: list[_Candidate] = []
+    seen: dict[tuple[int, int], _Candidate] = {}
+    inline_without_target = False
+    for root in _search_roots(tree, pred, lift_text=lift_text):
+        flat, screen_area = _flatten_subtree(root)
+        for fn in flat:
+            inline_hits = (
+                _inline_hits_for_node(
+                    fn,
+                    text_pred or work_pred,
+                    requested_match=requested_match,
+                    effective_match=effective_match,
+                ) if lift_text else []
+            )
+            if inline_hits:
+                if check_point:
+                    inline_hits = [
+                        hit for hit in inline_hits
+                        if _pred_matches_node(
+                            flat,
+                            replace(fn, attrs={
+                                **hit.attrs, "text": hit.text, "bounds": hit.tap_bounds,
+                                "clickable": hit.clickable, "enabled": hit.attrs.get("enabled", True),
+                            }),
+                            work_pred, screen_area=screen_area, lift_text=False, host_attrs=fn.attrs,
+                        )
+                    ]
+                candidates.extend(
+                    _Candidate(fn, hit, [fn])
+                    for hit in inline_hits
+                    if container_bounds is None or _center_in_bounds(hit.center, container_bounds)
+                )
+                continue
+            if lift_text and _has_real_inline_descendant(flat, fn, text_pred or work_pred):
+                continue
+            if track_inline and _inline_target_is_unresolvable(fn, pred, text_pred=text_pred):
+                inline_without_target = True
+            if not _pred_matches_node(flat, fn, work_pred, screen_area=screen_area, lift_text=lift_text):
+                continue
+            if container_bounds is not None:
+                center = _center_of_bounds(fn.attrs.get("bounds"))
+                if center is None or not _center_in_bounds(center, container_bounds):
+                    continue
+            target = fn
+            if lift_text and text_pred is not None and not _is_noninteractive_inline_node(fn):
+                target = _lift_tap_target(flat, fn.tree_index, screen_area=screen_area)
+            hit = _flat_to_hit(target)
+            if hit is None and not lift_text:
+                raise PlannedStepContractError("matched component has no usable bounds")
+            if hit is None and not (check_point and text_pred is not None):
+                continue
+
+            # Within can visit the same physical node through overlapping roots.
+            # Action candidates still carry every distinct source of a lifted hit.
+            key = (0, id(target.node)) if check_point else (id(root), target.tree_index)
+            candidate = seen.get(key)
+            if candidate is None:
+                candidate = _Candidate(target, hit, [])
+                seen[key] = candidate
+                candidates.append(candidate)
+            if not any(origin.node is fn.node for origin in candidate.origins):
+                candidate.origins.append(fn)
+
+    if prefer_visible:
+        visible = [
+            candidate for candidate in candidates
+            if candidate.hit is not None and _is_usable_tap_hit(candidate.hit)
+        ]
+        candidates = visible or candidates
+    ordered = sorted(candidates, key=_Candidate.sort_key)
+    for candidate in ordered:
+        if candidate.hit is not None:
+            candidate.hit = replace(
+                candidate.hit,
+                requested_match=requested_match,
+                effective_match=effective_match,
+                candidate_count=len(ordered),
+            )
+    index = pred.get("index")
+    if index is not None and (ordered or not allow_empty):
+        if index >= len(ordered):
+            raise SelectorResolutionError(
+                f"index {index} out of range for {len(ordered)} hit(s)",
+                candidates_summary=[candidate.target_row() for candidate in ordered],
+            )
+        ordered = [ordered[index]]
+    return ordered, inline_without_target
+
+
 def resolve_targets(
     tree: dict[str, Any], pred: dict[str, Any], *, lift_text: bool = True, allow_empty: bool = False
 ) -> list[ResolvedHit]:
     """Resolve candidates; waits may accept zero matches before applying a valid index."""
-    if not isinstance(tree, dict):
-        raise SelectorResolutionError("tree must be a dict")
-    if not isinstance(pred, dict):
-        raise SelectorResolutionError("pred must be a dict")
-
-    _validate_selector_predicate(pred)
-    text_pred = _text_predicate_with_inherited_match(pred)
-    requested_match, effective_match = _text_match_for_predicate(pred, text_pred)
-
-    work_pred = dict(pred)
-    work_pred.pop("scope", None)
-    work_pred.pop("within", None)
-
-    raw_hits: list[ResolvedHit] = []
-    seen: set[tuple[int, int]] = set()
-
-    for root in _search_roots(tree, pred, lift_text=lift_text):
-        flat, screen_area = _flatten_subtree(root)
-        for fn in flat:
-            inline_hits = _inline_hits_for_node(
-                fn,
-                text_pred or work_pred,
-                requested_match=requested_match,
-                effective_match=effective_match,
-            ) if lift_text else []
-            if inline_hits:
-                raw_hits.extend(inline_hits)
-                continue
-            if lift_text and _has_real_inline_descendant(flat, fn, text_pred or work_pred):
-                continue
-            if not _pred_matches_node(flat, fn, work_pred, screen_area=screen_area, lift_text=lift_text):
-                continue
-            if lift_text and (work_pred.get("by_text") is not None or (
-                work_pred.get("all")
-                and any(
-                    isinstance(s, dict) and s.get("by_text") is not None
-                    for s in (work_pred.get("all") or [])
-                )
-            )):
-                if _is_noninteractive_inline_node(fn):
-                    lifted = fn
-                else:
-                    lifted = _lift_tap_target(
-                        flat, fn.tree_index, screen_area=screen_area
-                    )
-                hit = _flat_to_hit(lifted)
-            else:
-                hit = _flat_to_hit(fn)
-            if hit is None and not lift_text:
-                raise PlannedStepContractError("matched component has no usable bounds")
-            seen_key = (id(root), hit.tree_index) if hit is not None else None
-            if hit is None or seen_key in seen:
-                continue
-            assert seen_key is not None
-            seen.add(seen_key)
-            raw_hits.append(hit)
-
-    ordered = _sort_hits(
-        [
-            replace(
-                hit,
-                requested_match=requested_match,
-                effective_match=effective_match,
-                candidate_count=len(raw_hits),
-                engine="resolver",
-            )
-            for hit in raw_hits
-        ]
-    )
-    index_raw = pred.get("index")
-    if index_raw is not None:
-        idx = int(index_raw)
-        if allow_empty and not ordered:
-            return []
-        if idx < 0 or idx >= len(ordered):
-            raise SelectorResolutionError(
-                f"index {idx} out of range for {len(ordered)} hit(s)",
-                candidates_summary=[h.summary_row() for h in ordered],
-            )
-        return [ordered[idx]]
-    return ordered
+    candidates, _ = _collect_candidates(tree, pred, lift_text=lift_text, allow_empty=allow_empty)
+    return [candidate.hit for candidate in candidates if candidate.hit is not None]
 
 
 def resolve_one(tree: dict[str, Any], pred: dict[str, Any], *, lift_text: bool = True) -> ResolvedHit:
@@ -1071,90 +997,199 @@ def resolve_one(tree: dict[str, Any], pred: dict[str, Any], *, lift_text: bool =
     return hits[0]
 
 
-def resolve_action_one(tree: dict[str, Any], pred: dict[str, Any]) -> ResolvedHit:
-    """Resolve one action target and distinguish aggregate inline text failures."""
+def _within_active_branch(flat: list[_FlatNode], node: _FlatNode) -> bool:
+    return all(
+        observable_bool(flat[index].attrs.get(name)) is not False
+        for index in (*node.parent_indices, node.tree_index)
+        for name in ("visible", "enabled")
+    )
 
-    hits = resolve_targets(tree, pred)
-    if not hits:
-        text_pred = _text_predicate_with_inherited_match(pred)
-        requested = text_pred.get("by_text") if text_pred else None
-        if requested is not None:
-            for root in _search_roots(tree, pred):
-                flat, screen_area = _flatten_subtree(root)
-                for fn in flat:
-                    if _inline_target_is_unresolvable(
-                        fn, pred, text_pred=text_pred
-                    ):
-                        raise SelectorResolutionError(
-                            f"inline target {requested!r} has no real fragment bounds/action",
-                            failure_code="inline_target_unresolvable",
-                            selector=_selector_evidence_for_predicate(
-                                pred, engine="resolver", candidate_count=0
-                            ),
-                            evidence={
-                                "resolution_kind": "aggregate_text_only",
-                                "fragment_bounds": None,
-                            },
-                        )
+
+def _can_handle_touch(attrs: dict[str, Any]) -> bool:
+    return bool(_attr_bool(attrs, "clickable") or attrs.get("action") or attrs.get("semantic_action"))
+
+
+def _contains_point(fn: _FlatNode, point: tuple[int, int]) -> bool:
+    rect = _usable_bounds(str(fn.attrs.get("bounds") or ""))
+    return rect is not None and rect[0] <= point[0] < rect[2] and rect[1] <= point[1] < rect[3]
+
+
+def _related(left: _FlatNode, right: _FlatNode) -> bool:
+    return (
+        left.tree_index == right.tree_index
+        or left.tree_index in right.parent_indices
+        or right.tree_index in left.parent_indices
+    )
+
+
+def _overlay_branch(flat: list[_FlatNode], node: _FlatNode) -> tuple[int, ...]:
+    return tuple(
+        index for index in (*node.parent_indices, node.tree_index)
+        if _is_overlay_type(str(flat[index].attrs.get("type") or ""))
+    )
+
+
+def _covers_bounds(node: _FlatNode, bounds: str) -> bool:
+    outer = _usable_bounds(str(node.attrs.get("bounds") or ""))
+    inner = _usable_bounds(bounds)
+    return outer is not None and inner is not None and (
+        outer[0] <= inner[0] and outer[1] <= inner[1]
+        and outer[2] >= inner[2] and outer[3] >= inner[3]
+    )
+
+
+def _conflicting_point(
+    tree: dict[str, Any], candidate: _Candidate, hit: ResolvedHit
+) -> bool:
+    if hit.resolution_kind is not None:
+        return False  # The dump supplied an independent fragment target.
+    if any(_contains_point(origin, hit.center) for origin in candidate.origins):
+        return False
+    if not any(_usable_bounds(str(origin.attrs.get("bounds") or "")) for origin in candidate.origins):
+        return True
+
+    flat, _ = _flatten_subtree(tree)
+    by_node = {id(fn.node): fn for fn in flat}
+    origins = [by_node[id(fn.node)] for fn in candidate.origins]
+    target = by_node[id(candidate.target.node)]
+    active_overlay = max(_overlay_branch(flat, origin) for origin in origins)
+
+    def can_intercept(fn: _FlatNode) -> bool:
+        overlay = _overlay_branch(flat, fn)
+        if overlay != active_overlay:
+            return overlay > active_overlay
+        # Treat an earlier covering branch as a backdrop only for an actual
+        # clickable owner. Its descendants and ordinary overlapping controls
+        # can still intercept the point.
+        return not (hit.clickable and fn.tree_index < target.tree_index and _covers_bounds(fn, hit.tap_bounds))
+
+    return any(
+        fn is not target
+        and not any(_related(fn, origin) for origin in origins)
+        and _can_handle_touch(fn.attrs)
+        and _contains_point(fn, hit.center)
+        and _within_active_branch(flat, fn)
+        and can_intercept(fn)
+        for fn in flat
+    )
+
+
+def _finalize_tap_hit(
+    candidate: _Candidate, container_bounds: str | None
+) -> ResolvedHit | None:
+    hit = candidate.hit
+    if hit is not None and _is_usable_tap_hit(hit) and (
+        container_bounds is None or _center_in_bounds(hit.center, container_bounds)
+    ):
+        return hit
+    # A fallback belongs to this candidate, including after applying index.
+    # There is no unique fallback when several distinct matched nodes can supply one.
+    if len(candidate.origins) == 1 and (hit is None or hit.resolution_kind is None):
+        fallback = _flat_to_hit(candidate.origins[0])
+        if fallback is not None and _is_usable_tap_hit(fallback):
+            return fallback if hit is None else replace(
+                fallback,
+                requested_match=hit.requested_match,
+                effective_match=hit.effective_match,
+                candidate_count=hit.candidate_count,
+            )
+    return None
+
+
+def _resolve_action_target(
+    tree: dict[str, Any],
+    pred: dict[str, Any],
+    *,
+    check_point: bool,
+    locating: bool = False,
+    container_bounds: str | None = None,
+    frame_tree: dict[str, Any] | None = None,
+    prefer_visible: bool = False,
+) -> ResolvedHit | None:
+    candidates, inline_without_target = _collect_candidates(
+        tree, pred, lift_text=True, allow_empty=locating,
+        check_point=check_point, container_bounds=container_bounds,
+        prefer_visible=prefer_visible, track_inline=not locating,
+    )
+    text_pred = _text_predicate_with_inherited_match(pred)
+    if not candidates:
+        if locating:
+            return None
+        if inline_without_target:
+            raise _inline_error(pred, candidate_count=0)
         raise SelectorResolutionError(
-            f"no matching UI target for action predicate {pred!r}",
-            candidates_summary=[],
-            selector=_selector_evidence_for_predicate(
-                pred, engine="resolver", candidate_count=0
-            ),
+            "no matching UI target for action predicate",
+            selector=_selector_evidence_for_predicate(pred, engine="resolver", candidate_count=0),
         )
-    if len(hits) > 1:
+    if len(candidates) > 1:
         raise SelectorResolutionError(
-            f"ambiguous action target for predicate {pred!r}: {len(hits)} candidates",
-            candidates_summary=candidates_summary(hits),
+            f"ambiguous action target: {len(candidates)} candidates",
+            candidates_summary=[candidate.target_row() for candidate in candidates],
             failure_code="selector_ambiguous",
             selector=_selector_evidence_for_predicate(
-                pred, engine="resolver", candidate_count=len(hits)
+                pred, engine="resolver", candidate_count=len(candidates)
             ),
-            evidence={
-                "candidate_count": len(hits),
-                "candidates": candidates_summary(hits),
-            },
         )
-    hit = hits[0]
-    if (
-        str(hit.type or "").lower() in {"span", "inline", "inlinetext"}
-        and not hit.clickable
-        and not (hit.attrs.get("action") or hit.attrs.get("semantic_action"))
+    candidate = candidates[0]
+    hit = candidate.hit
+    if text_pred is not None and (hit is None or hit.resolution_kind is None) and (
+        _is_noninteractive_inline_node(candidate.target)
+        or any(_inline_target_is_unresolvable(fn, pred, text_pred=text_pred) for fn in candidate.origins)
     ):
-        raise SelectorResolutionError(
-            "inline Span has no declared clickable semantics",
-            failure_code="inline_target_unresolvable",
-            selector=_selector_evidence_for_predicate(
-                pred, engine="resolver", candidate_count=1
-            ),
-            evidence={
-                "resolution_kind": "span_without_clickable_semantics",
-                "fragment_bounds": hit.tap_bounds or None,
-            },
-        )
-    text_pred = _text_predicate_with_inherited_match(pred)
-    if text_pred is not None and hit.resolution_kind is None:
-        # A fragment hit is the only valid substring click target. Normal full
-        # text/button targets are allowed to use their own bounds/ancestor.
-        for root in _search_roots(tree, pred):
-            flat, screen_area = _flatten_subtree(root)
-            for fn in flat:
-                if (
-                    (fn.tree_index == hit.tree_index or hit.tree_index in fn.parent_indices)
-                    and _inline_target_is_unresolvable(
-                        fn, pred, text_pred=text_pred
-                    )
-                ):
-                    raise SelectorResolutionError(
-                        "inline target has no independently clickable bounds",
-                        failure_code="inline_target_unresolvable",
-                        selector=_selector_evidence_for_predicate(
-                            pred, engine="resolver", candidate_count=1
-                        ),
-                        evidence={"resolution_kind": "aggregate_text_only"},
-                    )
+        raise _inline_error(pred, candidate_count=1)
+
+    if check_point and text_pred is not None:
+        hit = _finalize_tap_hit(candidate, container_bounds)
+        if hit is None or _conflicting_point(tree if frame_tree is None else frame_tree, candidate, hit):
+            raise UnsafeActionTarget(pred, candidate.origin_rows())
+    elif locating:
+        # Keep the legacy geometric fallback for scroll-only location.
+        hit = _finalize_tap_hit(candidate, container_bounds) or hit
     return hit
+
+
+def _inline_error(pred: dict[str, Any], *, candidate_count: int) -> SelectorResolutionError:
+    return SelectorResolutionError(
+        "inline target has no independently clickable bounds or action",
+        failure_code="inline_target_unresolvable",
+        selector=_selector_evidence_for_predicate(
+            pred, engine="resolver", candidate_count=candidate_count
+        ),
+        evidence={"resolution_kind": "aggregate_text_only"},
+    )
+
+
+def resolve_action_one(
+    tree: dict[str, Any], pred: dict[str, Any], *, check_point: bool = True, prefer_visible: bool = False
+) -> ResolvedHit:
+    """Resolve exactly one action target, validating a text-derived injection point."""
+    hit = _resolve_action_target(tree, pred, check_point=check_point, prefer_visible=prefer_visible)
+    assert hit is not None
+    return hit
+
+
+def resolve_scroll_target(
+    tree: dict[str, Any],
+    pred: dict[str, Any],
+    *,
+    tap: bool,
+    container_bounds: str | None = None,
+    frame_tree: dict[str, Any] | None = None,
+) -> ResolvedHit | None:
+    """Locate a candidate in a scroll frame and validate it only when tapping."""
+    return _resolve_action_target(
+        tree, pred, check_point=tap, locating=True,
+        container_bounds=container_bounds, frame_tree=frame_tree,
+    )
+
+
+def resolve_first_hit_match_center_in_container(
+    tree: dict[str, Any], pred: dict[str, Any], container_bounds_s: str
+) -> ResolvedHit | None:
+    """Resolve a target whose original match center is inside the container."""
+    if not container_bounds_s:
+        return None
+    return resolve_scroll_target(tree, pred, tap=False, container_bounds=container_bounds_s)
 
 
 def candidates_summary(hits: list[ResolvedHit]) -> list[dict[str, Any]]:

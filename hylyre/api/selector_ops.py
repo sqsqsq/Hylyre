@@ -7,18 +7,15 @@ import time
 from typing import Any
 
 from hylyre.api.exceptions import AssertionMismatch, SelectorResolutionError
-from hylyre.api.selector_contract import selector_evidence
 from hylyre.api.selector_resolve import (
     ResolvedHit,
     candidates_summary,
-    finalize_tap_hit,
     has_rich_selector_fields,
     node_for_hit,
     resolve_action_one,
-    resolve_first_hit_match_center_in_container,
+    resolve_scroll_target,
     resolve_targets,
 )
-from hylyre.diagnostic_log import diagnostic_log
 
 if False:  # TYPE_CHECKING
     from hylyre.api.agent import HylyreAgent
@@ -112,20 +109,19 @@ def uses_native_input_only(block: dict[str, Any]) -> bool:
 
 
 async def resolve_input_hit(agent: Any, block: dict[str, Any]) -> ResolvedHit:
-    payload = await agent.dump_ui()
-    tree = tree_from_dump(payload)
-    pred = pred_from_input_block(block)
+    return await _resolve_point(agent, pred_from_input_block(block))
+
+
+async def _resolve_point(
+    agent: Any, pred: dict[str, Any], *, prefer_visible: bool = False
+) -> ResolvedHit:
     try:
-        hit = resolve_action_one(tree, pred)
-    except SelectorResolutionError as e:
-        summary = e.candidates_summary or candidates_summary(
-            resolve_targets(tree, pred)
+        return resolve_action_one(
+            tree_from_dump(await agent.dump_ui()), pred, prefer_visible=prefer_visible
         )
-        diagnostic_log(
-            f"input selector_resolve miss pred={pred!r} candidates={summary!r}"
-        )
+    except SelectorResolutionError as exc:
+        exc.selector = {**(exc.selector or {}), "predicate": pred}
         raise
-    return hit
 
 
 def _node_bounds(node: dict[str, Any]) -> str:
@@ -147,92 +143,33 @@ def is_pure_by_text_pred(pred: dict[str, Any]) -> bool:
     )
 
 
-def _scroll_hit(tree: dict[str, Any], pred: dict[str, Any], hit: ResolvedHit) -> ResolvedHit:
-    return finalize_tap_hit(tree, pred, hit)
-
-
-def _require_unique_scroll_hit(
-    hits: list[ResolvedHit], pred: dict[str, Any]
-) -> ResolvedHit | None:
-    if not hits:
-        return None
-    if len(hits) > 1:
-        raise SelectorResolutionError(
-            f"ambiguous scroll target for predicate {pred!r}: {len(hits)} candidates",
-            candidates_summary=candidates_summary(hits),
-            failure_code="selector_ambiguous",
-            selector=selector_evidence(
-                pred, engine="resolver", candidate_count=len(hits)
-            ),
-            evidence={"candidate_count": len(hits)},
-        )
-    return hits[0]
-
-
 def _require_unique_container_hit(
     tree: dict[str, Any], pred: dict[str, Any]
 ) -> ResolvedHit:
     hits = resolve_targets(tree, pred)
     if not hits:
         raise SelectorResolutionError(
-            f"scroll container not found for predicate {pred!r}",
+            "scroll container not found",
             failure_code="selector_not_found",
-            selector=selector_evidence(pred, engine="resolver", candidate_count=0),
+            selector={"predicate": pred},
             evidence={"candidate_count": 0, "container": "not_found"},
         )
     if len(hits) > 1:
         raise SelectorResolutionError(
-            f"ambiguous scroll container for predicate {pred!r}: {len(hits)} candidates",
+            f"ambiguous scroll container: {len(hits)} candidates",
             candidates_summary=candidates_summary(hits),
             failure_code="selector_ambiguous",
-            selector=selector_evidence(
-                pred, engine="resolver", candidate_count=len(hits)
-            ),
+            selector={"predicate": pred},
             evidence={"candidate_count": len(hits), "container": "ambiguous"},
         )
     return hits[0]
 
 
-async def _try_pure_by_text_resolve_fallback(
-    agent: Any, target_pred: dict[str, Any]
-) -> ResolvedHit:
-    """After scroll loop (no container), re-dump and apply the same resolver."""
-    text = str(target_pred["by_text"])
-    payload = await agent.dump_ui()
-    tree = tree_from_dump(payload)
-    bare = {"by_text": text}
-    if target_pred.get("match") is not None:
-        bare["match"] = target_pred["match"]
-    for pred in ({"by_text": text, "visible": True}, bare):
-        hits = resolve_targets(tree, pred)
-        if len(hits) == 1:
-            return _scroll_hit(tree, bare, resolve_action_one(tree, pred))
-        if len(hits) > 1:
-            return resolve_action_one(tree, pred)
-    raise SelectorResolutionError(
-        f"scroll_until_visible: target not found for by_text {text!r}",
-        candidates_summary=candidates_summary(resolve_targets(tree, bare)),
-        selector=bare,
-    )
-
-
 async def resolve_touch_hit(agent: Any, touch: dict[str, Any]) -> ResolvedHit:
-    payload = await agent.dump_ui()
-    tree = tree_from_dump(payload)
-    pred = pred_from_touch_block(touch)
-    if touch.get("by_text") is not None and not has_rich_selector_fields(touch):
-        pred.setdefault("visible", True)
-    try:
-        hit = resolve_action_one(tree, pred)
-    except SelectorResolutionError as e:
-        summary = e.candidates_summary or candidates_summary(
-            resolve_targets(tree, pred)
-        )
-        diagnostic_log(
-            f"selector_resolve miss pred={pred!r} candidates={summary!r}"
-        )
-        raise
-    return hit
+    return await _resolve_point(
+        agent, pred_from_touch_block(touch),
+        prefer_visible=touch.get("by_text") is not None and not has_rich_selector_fields(touch),
+    )
 
 
 async def wait_rich_selector(
@@ -371,100 +308,72 @@ async def scroll_until_visible(
     container: dict[str, Any] | None,
     max_scrolls: int = 15,
     swipe_distance: int = 60,
+    tap: bool = False,
+    request_pred: dict[str, Any] | None = None,
 ) -> ResolvedHit:
-    from hylyre.cli.commands.collect_cmd import (
-        _build_swipe_payload,
-        _visible_rows_fingerprint,
-        find_scroll_root,
-    )
+    from hylyre.cli.commands.collect_cmd import _build_swipe_payload, find_scroll_root
 
     container_selector = dict(container) if container else None
-    swipe_area: dict[str, Any] = (
-        dict(container) if container else {"by_type": "List"}
-    )
-    for i in range(max_scrolls):
-        payload = await agent.dump_ui()
-        tree = tree_from_dump(payload)
+    swipe_area = container_selector or {"by_type": "List"}
+    request = target_pred if request_pred is None else request_pred
+    scrolls = 0
+    limit = max(0, max_scrolls)
+    try:
+        for attempt in range(limit + 1):
+            tree = tree_from_dump(await agent.dump_ui())
+            search_root = tree
+            if container_selector is not None:
+                search_root = node_for_hit(tree, _require_unique_container_hit(tree, container_selector))
 
-        # (1) Already-visible short-circuit — independent of scrollable
-        selected_container: dict[str, Any] | None = None
-        if container_selector is not None:
-            container_hit = _require_unique_container_hit(tree, container_selector)
-            selected_container = node_for_hit(tree, container_hit)
-            if selected_container is not None:
-                hits = resolve_targets(selected_container, target_pred)
-                best = _require_unique_scroll_hit(hits, target_pred)
-                if best is not None:
-                    return _scroll_hit(
-                        tree,
-                        target_pred,
-                        resolve_action_one(selected_container, target_pred),
-                    )
-                if i == 0:
-                    bounds = _node_bounds(selected_container)
-                    if bounds:
-                        bounded = resolve_first_hit_match_center_in_container(
-                            tree, target_pred, bounds
-                        )
-                        if bounded is not None:
-                            return bounded
-        else:
-            hits = resolve_targets(tree, target_pred)
-            best = _require_unique_scroll_hit(hits, target_pred)
-            if best is not None:
-                return _scroll_hit(
-                    tree, target_pred, resolve_action_one(tree, target_pred)
-                )
+            # A target already in view does not require a scrollable container.
+            hit = resolve_scroll_target(search_root, target_pred, tap=tap, frame_tree=tree)
+            if hit is None and container_selector is not None:
+                bounds = _node_bounds(search_root)
+                if bounds:
+                    hit = resolve_scroll_target(tree, target_pred, tap=tap, container_bounds=bounds)
+            if hit is not None:
+                return hit
+            if attempt == limit:
+                break
 
-        # (2) Scroll decision — still requires scrollable root
-        scroll_probe = dict(swipe_area)
-        scroll_probe.setdefault("scrollable", True)
-        try:
-            _require_unique_container_hit(tree, scroll_probe)
-            scroll_root = find_scroll_root(
-                selected_container if selected_container is not None else tree,
-                swipe_area,
-            )
-        except SelectorResolutionError as exc:
-            if (
-                container_selector is not None
-                or i != 0
-                or exc.failure_code != "selector_not_found"
-            ):
-                raise
-            # The implicit List probe is only a compatibility hint.  If no
-            # List exists, require a unique scrollable Scroll before falling
-            # back; never take the first DFS hit.
-            swipe_area = {"by_type": "Scroll"}
+            # The implicit List probe is a compatibility hint. With no List,
+            # require a unique scrollable Scroll instead of picking the first one.
             try:
-                _require_unique_container_hit(
-                    tree, {"by_type": "Scroll", "scrollable": True}
-                )
-            except SelectorResolutionError as fallback_exc:
-                if fallback_exc.failure_code != "selector_not_found":
+                _require_unique_container_hit(tree, {**swipe_area, "scrollable": True})
+            except SelectorResolutionError as exc:
+                if container_selector is not None:
+                    exc.selector = {**(exc.selector or {}), "predicate": container_selector}
                     raise
-                # No scroll container is a valid state for the legacy
-                # by_text fallback; it must still resolve the target strictly
-                # rather than inventing a scroll action.
-                scroll_root = None
-            else:
-                scroll_root = find_scroll_root(tree, {"by_type": "Scroll"})
-        if scroll_root is None:
-            break
-        swipe_payload = _build_swipe_payload(
-            "UP", swipe_distance, swipe_area, scroll_root
-        )
-        await agent.run_planned_swipe(swipe_payload)
-        await asyncio.sleep(0.2)
-        payload2 = await agent.dump_ui()
-        tree2 = tree_from_dump(payload2)
-        fp = _visible_rows_fingerprint(tree2, swipe_area, None)
-        _ = fp  # bounce detection optional
+                if attempt or exc.failure_code != "selector_not_found":
+                    raise
+                swipe_area = {"by_type": "Scroll"}
+                try:
+                    _require_unique_container_hit(tree, {"by_type": "Scroll", "scrollable": True})
+                except SelectorResolutionError as fallback_exc:
+                    if fallback_exc.failure_code != "selector_not_found":
+                        raise
+                    break
+            scroll_root = find_scroll_root(search_root, swipe_area)
+            if scroll_root is None:
+                break
+            swipe_payload = _build_swipe_payload("UP", swipe_distance, swipe_area, scroll_root)
+            await agent.run_planned_swipe(swipe_payload)
+            scrolls += 1
+            await asyncio.sleep(0.2)
 
-    if container is None and is_pure_by_text_pred(target_pred):
-        return await _try_pure_by_text_resolve_fallback(agent, target_pred)
-
-    raise SelectorResolutionError(
-        f"scroll_until_visible: target not found after {max_scrolls} scrolls",
-        candidates_summary=[],
-    )
+        if container is None and is_pure_by_text_pred(target_pred):
+            # The last frame can expose a real label with a degenerate lifted node.
+            # Only an implicit visibility filter is eligible for this fallback on tap.
+            fallback = {
+                k: v for k, v in target_pred.items()
+                if k != "visible" or (tap and k in request)
+            }
+            hit = resolve_scroll_target(tree, fallback, tap=tap)
+            if hit is not None:
+                return hit
+        raise SelectorResolutionError(f"scroll_until_visible: target not found after {scrolls} scrolls")
+    except SelectorResolutionError as exc:
+        if not exc.selector or exc.selector.get("predicate") is not container_selector:
+            exc.selector = {**(exc.selector or {}), "predicate": request}
+        exc.scrolls_performed = scrolls
+        raise

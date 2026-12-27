@@ -6,7 +6,7 @@
 - **Agent 默认如何用 Hylyre（不必每轮交代）**：[AGENTS.md](AGENTS.md) + [`.cursor/rules/hylyre.mdc`](.cursor/rules/hylyre.mdc)；MCP 一次性配置：[docs/cursor-mcp-setup.md](docs/cursor-mcp-setup.md)
 - **进度**：[docs/progress.md](docs/progress.md)
 - **输出契约（SSOT）**：`hylyre/contracts/`（`trace.json` / 测试报告章节与枚举）；确定性执行、selector 与证据说明见 [docs/deterministic-verification.md](docs/deterministic-verification.md)
-- **当前版本**：Hylyre **0.6.2**，修复 Windows 上 `session start` 启动后台设备会话时弹出终端窗口的问题。版本记录见 [变更说明](CHANGELOG.md)。
+- **当前版本** Hylyre **0.6.3** 会在注入前拦截文本定位导致的相邻控件误触。版本记录见 [变更说明](CHANGELOG.md)。
 
 与业务仓 [SimulatedWalletForHmos](https://github.com/sqsqsq/SimulatedWalletForHmos) 的 **framework** 为**单向输出**关系：本仓不引用其代码；兼容性别名通过 GitHub Actions `compat-framework.yml` **软提醒**（不阻塞主 CI）。
 

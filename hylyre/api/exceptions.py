@@ -30,7 +30,7 @@ class PlannedStepContractError(ValueError):
 
 
 class SelectorResolutionError(Exception):
-    """No matching UI target for a rich selector predicate."""
+    """A rich selector could not resolve the requested target."""
 
     def __init__(
         self,
@@ -46,10 +46,23 @@ class SelectorResolutionError(Exception):
         self.failure_kind = "selector"
         self.failure_code = failure_code
         self.selector = selector
+        self.scrolls_performed = 0
         self.evidence = evidence or {
             "candidate_count": len(self.candidates_summary),
             "candidates": list(self.candidates_summary),
         }
+
+
+class UnsafeActionTarget(SelectorResolutionError):
+    """The selected text cannot safely be acted on at the resolved point."""
+
+    def __init__(self, predicate: dict, candidates: list[dict]) -> None:
+        super().__init__(
+            "Text target has no safe action point. Choose a more specific selector.",
+            failure_code="unsafe_action_target",
+            selector={"predicate": predicate},
+            candidates_summary=candidates,
+        )
 
 
 class SelectorContractError(SelectorResolutionError):

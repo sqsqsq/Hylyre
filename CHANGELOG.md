@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.3 — 文本动作目标与状态观察
+
+- 文本触控、输入聚焦、滚动后点选及手势端点共用最终触点校验。解析保留同一帧的原匹配与升父关系，升父落点冲突时返回 `selector.x_hylyre.unsafe_action_target`。失败回件保留原请求、真实候选及点选前已执行的滚动次数。
+- 补充按 ID 等待状态、读取实际属性和解释 `property_observations` 的示例。既有属性等待语义继续适用。
+
 ## 0.6.2 — 2026-11-20 — Windows 后台会话无窗口启动
 
 - Windows 上的 `session start` 通过当前 Python 环境无窗口启动 daemon，避免虚拟环境启动器拉起解释器时出现额外终端窗口。

@@ -289,24 +289,24 @@ class HylyreAgent(CommonOperationsMixin):
             mode_kwargs["mode"] = touch["mode"]
         if "press_time" in touch:
             mode_kwargs["press_time"] = touch["press_time"]
+        from hylyre.api.selector_ops import pred_from_touch_block, resolve_touch_hit
+
+        native = uses_native_only(touch)
+        resolve_point = not native and uses_resolver(touch)
+        pred = pred_from_touch_block(touch)
+        hit = None
         scroll_into = touch.get("scroll_into_view")
         if isinstance(scroll_into, dict):
-            pred = {
-                k: touch[k]
-                for k in (
-                    "by_text", "by_id", "by_type", "by_key", "match", "scope",
-                    "within", "below", "above", "after", "before", "all", "index",
-                    "visible", "clickable", "enabled", "scrollable", "checked", "checkable", "focused",
-                )
-                if touch.get(k) is not None
-            }
-            await scroll_until_visible(
+            scroll_hit = await scroll_until_visible(
                 self,
                 target_pred=pred,
                 container=scroll_into,
+                tap=resolve_point,
             )
+            if resolve_point:
+                hit = scroll_hit
 
-        if uses_native_only(touch):
+        if native:
             kwargs = self._touch_from_payload(touch)
             kwargs["wait_time"] = wt
             kwargs.update(mode_kwargs)
@@ -317,17 +317,13 @@ class HylyreAgent(CommonOperationsMixin):
                 engine="native",
             )
 
-        if uses_resolver(touch):
-            from hylyre.api.selector_ops import (
-                pred_from_touch_block,
-                resolve_touch_hit,
-            )
-
-            hit = await resolve_touch_hit(self, touch)
+        if resolve_point:
+            if hit is None:
+                hit = await resolve_touch_hit(self, touch)
             await self._ui.touch(x=hit.center[0], y=hit.center[1], wait_time=wt, **mode_kwargs)
             return _passed_action(
                 "touch",
-                selector=_hit_selector(pred_from_touch_block(touch), hit),
+                selector=_hit_selector(pred, hit),
                 engine=hit.engine,
                 center=list(hit.center),
                 resolution_kind=hit.resolution_kind,
@@ -383,6 +379,7 @@ class HylyreAgent(CommonOperationsMixin):
                 "input",
                 selector=_hit_selector(pred_from_input_block(block), hit),
                 engine=hit.engine,
+                center=list(hit.center),
                 text_supplied=True,
             )
         bt = block.get("by_text", by_text)
@@ -583,7 +580,7 @@ class HylyreAgent(CommonOperationsMixin):
     ) -> Any:
         payload = await self.dump_ui()
         tree = tree_from_dump(payload)
-        return resolve_action_one(tree, selector)
+        return resolve_action_one(tree, selector, check_point=False)
 
     async def _apply_swipe_block(self, block: dict[str, Any]) -> dict[str, Any]:
         direction = block.get("direction")
@@ -803,22 +800,26 @@ class HylyreAgent(CommonOperationsMixin):
         }
         if not pred:
             raise ValueError("scroll_to requires a target selector")
+        request = dict(pred)
         if pred.get("by_text") is not None and not has_rich_selector_fields(pred):
             pred.setdefault("visible", True)
+        tap = block.get("tap") is True
         hit = await scroll_until_visible(
             self,
             target_pred=pred,
             container=container if isinstance(container, dict) else None,
             max_scrolls=int(block.get("max_scrolls") or 15),
             swipe_distance=int(block.get("swipe_distance") or 60),
+            tap=tap,
+            request_pred=request,
         )
-        if block.get("tap") is True:
+        if tap:
             await self._ui.touch(x=hit.center[0], y=hit.center[1], wait_time=0.1)
         return _passed_action(
             "scroll_to",
-            selector=_hit_selector(self._selector_predicate(block), hit),
+            selector=_hit_selector(request, hit),
             engine=hit.engine,
-            tap=block.get("tap") is True,
+            tap=tap,
             center=list(hit.center),
             resolution_kind=hit.resolution_kind,
             fragment_bounds=hit.fragment_bounds,

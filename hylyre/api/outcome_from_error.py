@@ -23,6 +23,7 @@ from hylyre.api.exceptions import (
     StepSkipped,
 )
 from hylyre.api.outcome import (
+    ActionObservation,
     Failure,
     OperationFailed,
     OperationOutcome,
@@ -35,11 +36,12 @@ from hylyre.api.outcome import (
 
 __all__ = ["typed_exception_outcome"]
 
-#: Legacy resolver failure codes -> v1 (domain, code).
-_SELECTOR_CODES: dict[str, tuple[str, str]] = {
-    "selector_not_found": ("selector", "selector.not_found"),
-    "selector_ambiguous": ("selector", "selector.ambiguous"),
-    "inline_target_unresolvable": ("selector", "selector.inline_unresolvable"),
+#: Legacy resolver failure codes -> v1 selector codes.
+_SELECTOR_CODES: dict[str, str] = {
+    "selector_not_found": "selector.not_found",
+    "selector_ambiguous": "selector.ambiguous",
+    "inline_target_unresolvable": "selector.inline_unresolvable",
+    "unsafe_action_target": "selector.x_hylyre.unsafe_action_target",
 }
 
 
@@ -67,18 +69,14 @@ def _candidates(exc: SelectorResolutionError) -> list[dict[str, Any]]:
     for row in rows:
         if not isinstance(row, dict):
             continue
-        out.append(
-            {
-                "id": row.get("id") or None,
-                "type": row.get("type") or None,
-                "bounds": row.get("bounds") or None,
-            }
-        )
+        out.append({key: row[key] or None for key in ("id", "type", "bounds") if key in row})
     return out
 
 
 def _selector_outcome(
-    exc: SelectorResolutionError, planned_block: dict[str, Any] | None = None
+    exc: SelectorResolutionError,
+    planned_block: dict[str, Any] | None = None,
+    observation: ActionObservation | None = None,
 ) -> OperationFailed:
     code = str(getattr(exc, "failure_code", "") or "selector_not_found")
     if code not in _SELECTOR_CODES:
@@ -88,7 +86,7 @@ def _selector_outcome(
             f"resolver produced an unmapped failure_code {code!r}; register it "
             "in _SELECTOR_CODES together with its v1 code"
         )
-    domain, v1_code = _SELECTOR_CODES[code]
+    v1_code = _SELECTOR_CODES[code]
     request = _request_from_legacy(getattr(exc, "selector", None), planned_block)
     candidates = _candidates(exc)
 
@@ -104,18 +102,32 @@ def _selector_outcome(
             fragment_anchor=None,
             fragment_bounds=None,
         )
+    elif code == "unsafe_action_target":
+        resolution = SelectorResolution.unresolvable(
+            "selector.x_hylyre.conflicting_hit",
+            dump_status="available",
+            request_complete=True,
+            resolver_entered=True,
+            candidate_countable=True,
+            candidate_count=len(candidates),
+            candidates=candidates,
+        )
     else:
         resolution = SelectorResolution.not_found()
 
     return OperationFailed(
-        failure=Failure(domain, v1_code, {"resolver_code": code}),
+        failure=Failure("selector", v1_code, {"resolver_code": code}),
         selector=SelectorEvidence(request, resolution),
+        observation=observation,
         diagnostic=str(exc)[:4000],
     )
 
 
 def typed_exception_outcome(
-    exc: BaseException, planned_block: dict[str, Any] | None = None
+    exc: BaseException,
+    planned_block: dict[str, Any] | None = None,
+    *,
+    observation: ActionObservation | None = None,
 ) -> OperationOutcome | None:
     """Return the outcome for a typed control-flow exception, else ``None``.
 
@@ -140,19 +152,19 @@ def typed_exception_outcome(
             diagnostic=str(exc)[:4000],
         )
     if isinstance(exc, SelectorResolutionError):
-        return _selector_outcome(exc, planned_block)
+        return _selector_outcome(exc, planned_block, observation)
     if isinstance(exc, AssertionMismatch):
         evidence = getattr(exc, "evidence", None) or {}
         from hylyre.api.outcome import AssertionObservation
 
-        observation = AssertionObservation(
+        assertion = AssertionObservation(
             "custom",
             False,
             {k: v for k, v in evidence.items() if k != "result"},
         )
         return OperationFailed(
             failure=Failure("assertion", "assertion.mismatch"),
-            observation=observation,
+            observation=assertion,
             diagnostic=str(exc)[:4000],
         )
     if isinstance(exc, StepSkipped):

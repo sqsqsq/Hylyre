@@ -186,7 +186,7 @@ hylyre run scroll --json "{\"scroll\":{\"direction\":\"down\",\"steps\":6}}"
 
 ## `scroll_to`（滚到目标）
 
-根键 **`scroll_to`**：在容器子树内循环 **dump → 解析目标 → 容器内 swipe**，直到命中或达到 **`max_scrolls`**（指纹稳定/回弹时提前终止）。可选 **`tap:true`** 找到后点击。**已可见短路在滚动之前**：容器匹配不要求 `scrollable=true`（HarmonyOS 一屏内容时 Scroll 常报告 `scrollable: false`）；目标已在容器/屏内时第 0 轮直接命中，**即使容器不可滚**。指定 **`in`** 时，若子树未命中，会在全树中查找 **匹配节点 center 落在容器 bounds 内** 的目标并立即返回（容器外同名不会短路；指定 `in` 时不再跨容器 List→Scroll 降级）。无 **`in`** 时循环结束后依次尝试：全树 resolve 重试（去掉 `visible` 过滤）→ **`UiDriver.locate_by_text`（Hypium `BY.text` + `find_component`）**；`scroll_to` 且 **`tap:true`** 时若仍失败，与 **`touch`** 相同走 **`by_text` 原生 tap**。
+**`scroll_to`** 每轮先读取 UI 树并解析目标，最多滚动 **`max_scrolls`** 次，最后一次滚动后也会检查。已匹配的容器即使当前不可滚动，也能定位其中的可见目标。指定 **`in`** 时，先查容器子树，未命中再按原匹配节点中心和容器边界定位。无 **`in`** 的简单文本定位可在末帧去掉内部可见性过滤后重试解析。**`tap:true`** 通过最终落点校验后才注入点选。发生冲突时回件会给出拒绝原因及此前的滚动次数。
 
 ```bash
 hylyre run scroll-to --json '{"scroll_to":{"by_text":"招商银行","in":{"by_type":"List"},"max_scrolls":15,"tap":true}}'
@@ -215,6 +215,8 @@ MCP：**`hylyre_run_scroll_to`**（payload 根键须含 `scroll_to` 或整步对
 - **`all` (AND)**：点击及不含新状态约束的旧 rich 等待中，`by_text` 先抬升，再对抬升后的目标应用 `by_type`/`clickable` 等谓词。
 - **`scope:"top_overlay"`**：启发式取最上层 Sheet/Dialog/Popup 子树（HarmonyOS `bindSheet` 场景）。
 - **`wait_for` / `wait_gone`**：含富字段时轮询 dump+解析；仅当含 `checked`/`checkable`/`focused`（含嵌套）时，整条谓词按实际匹配节点判断，不抬升。其它旧 rich 等待保持原抬升语义；组件查询/清空/勾选设置始终使用实际匹配节点。纯单属性仍走 Hypium `wait_for_component`。
+
+确认指定控件处于禁用状态可用 `{"wait_for":{"by_id":"undo","enabled":false}}`。`wait_gone` 只检查所给组合已不匹配，候选缺失也可能满足。`property_observations` 列出用于解释匹配结果的候选及可观察属性。属性不可观察时会报告能力问题。
 - **`input`**（0.4.0+）：`by_text`、`by_type`/`by_key`/富字段或 **`into`** → 统一解析 → **touch 聚焦** → **当前光标输入**；`by_id` 可走原生；无选择器时落当前聚焦框。所有文本 selector 都显式遵循 `exact`/`contains`。
 
 逃生：**`prefer_native_text:true`** 恢复旧 `by_text` 原生行为。

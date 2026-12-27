@@ -80,8 +80,17 @@
 {"input":{"into":{"by_type":"TextInput","scope":"top_overlay"},"text":"123456"}}
 {"touch":{"all":[{"by_text":"下一步"},{"by_type":"Button"}],"scope":"top_overlay"}}
 {"wait_for":{"by_text":"短信验证","scope":"top_overlay","timeout":10}}
+{"wait_for":{"by_id":"undo","enabled":false,"timeout":3}}
+{"wait_gone":{"by_id":"undo","enabled":true,"timeout":3}}
+{"get_component_property":{"target":{"by_id":"undo"},"property":"enabled"}}
 {"scroll_to":{"by_text":"招商银行","in":{"by_type":"List"},"max_scrolls":15,"tap":true}}
 ```
+
+要等指定控件处于禁用状态，使用稳定 ID 和 `wait_for enabled:false`。`wait_gone enabled:true` 仅证明该组合不再匹配，控件消失也可满足它。`get_component_property` 可读取实际控件的属性，单独查询不计作断言。
+
+复合文本等待保留既有升父语义，`enabled` 可能来自升父后的对象。包含 `checked`、`checkable` 或 `focused`（包括嵌套条件）时，整条谓词在实际匹配节点上求值。`wait_for` 的 `resolution.state=not_found` 表示完整谓词零匹配。`observation.facts.property_observations` 可列出各诊断候选的实际观测值，显式 `false` 表示观察到假。属性缺失或不可读时会报告能力问题。
+
+文本动作的最终落点若与独立可操作控件冲突，会返回 `selector.x_hylyre.unsafe_action_target`，保持 `resolution.state=unresolvable`。此时可使用稳定 ID 或更精确的选择器重新定位。输入聚焦、`scroll_to.tap` 和手势的文本端点也适用同一检查。失败回件保留点选前已执行的滚动次数。
 
 **`assert_toast`** 另支持：
 
@@ -92,7 +101,7 @@
 
 **`scroll`**：省略 **`at`** 且无顶层 **`x`/`y`** 时，会读 **`_hylyre_hints.scrollable_containers`** 自动取第一个可滚动容器中心；失败回退屏幕中心比例 `(0.5,0.5)`。
 
-**`scroll_to`** 字段：`by_text`/`by_id`/`by_type`/`by_key`（目标）、`in`（容器选择器，可省略）、`max_scrolls`（默认 15）、`tap`（找到后是否点击，默认 false）。**已可见短路优先于滚动**：容器按 selector 匹配，不要求 `scrollable`；目标已在容器 bounds 内可见时立即命中（含 `scrollable: false` 的 Scroll）。指定 `in` 时先在容器子树匹配，未中则用匹配节点 center 做 bounds 兜底（多候选按 clickable 等排序）；lift 到零面积 clickable 时 tap 回退 Text center。指定 `in` 时不会对屏外同名做全局 resolve / native 回退。无 `in` 时循环外：resolve 重试 → `locate_by_text`（Hypium）→ `tap:true` 时最终 `touch(by_text=…)`。
+**`scroll_to`** 支持目标选择器、`in`（可选容器选择器）、`max_scrolls`（默认 15）和 `tap`（命中后点击，默认 false）。每次滚动前及最后一次滚动后检查可见目标，即使容器当前不可滚动也可命中。指定 `in` 时先匹配容器子树，再以原匹配节点的中心和容器边界定位。升父边界退化时可使用同一个原匹配节点的有效中心。无容器的简单文本定位可在末帧去掉内部可见性过滤后重试解析。
 
 **`swipe` / `scroll` / `action.type` 为 `swipe` 或 `scroll`** 的字段说明、列表虚拟化、半屏模态及 **`dump-ui`** 的关系，见 [`agent-loop.md`](./agent-loop.md) 中的 **列表与滚屏** 与 **自然语言未约定手势时** 两节。
 
